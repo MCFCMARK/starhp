@@ -316,6 +316,36 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+class UpstreamManifestError(HTTPException):
+    """Report the upstream status without exposing response bodies or tokens."""
+
+    def __init__(self, status, hop):
+        self.upstream_status = int(status)
+        self.stage = "initial manifest request" if hop == 0 else f"redirect hop {hop}"
+        public_status = status if status in (401, 403, 404, 429) else 502
+        super().__init__(public_status, f"Upstream HTTP {status} at {self.stage}")
+
+
+def log_upstream_failure(response, channel_key, hop, url):
+    # Only allowlisted operational headers; never log cookies, auth, URLs or bodies.
+    allowed = ("server", "date", "content-type", "retry-after", "x-request-id", "cf-ray")
+    fields = {}
+    for name in allowed:
+        value = response.headers.get(name)
+        if value:
+            fields[name] = "".join(c if 32 <= ord(c) < 127 else "?" for c in str(value))[:160]
+    logger.warning(
+        "Upstream failure | channel=%s | hop=%s | host=%s | status=%s | headers=%s",
+        channel_key, hop, urlparse(url).hostname, response.status_code, fields,
+    )
+
+
+def upstream_error_fields(exc):
+    if isinstance(exc, UpstreamManifestError):
+        return {"upstream_status": exc.upstream_status, "stage": exc.stage}
+    return {}
+
+
 def build_public_error_message(exc):
     if isinstance(exc, HTTPException):
         return str(exc.detail or "Request failed")
@@ -413,8 +443,8 @@ async def resolve_stream_url_with_proxy(channel_key, upstream_proxy):
                 current_url = target
                 continue
             if status >= 400:
-                stage = "initial manifest request" if hop == 0 else "redirect hop " + str(hop)
-                raise HTTPException(502, f"Upstream HTTP {status} at {stage}")
+                log_upstream_failure(response, channel_key, hop, current_url)
+                raise UpstreamManifestError(status, hop)
             if status == 200 and is_manifest_response(response):
                 return current_url
             raise HTTPException(502, "Upstream returned a non-MPD response instead of a manifest")
@@ -446,7 +476,7 @@ async def root(_request: Request):
             success=True,
             status_code=200,
             message="starhub-manifest-proxy ready",
-            version="render-fix1",
+            version="render-diagnostics2",
             endpoints={
                 "get_stream": f"{ROUTE_PREFIX}/get-stream?channel_id=beINSports5",
                 "manifest_redirect": "/FIFAWCCh1/index.mpd",
@@ -522,6 +552,7 @@ async def get_stream(request: Request):
                 status_code=exc.status_code,
                 message=build_public_error_message(exc),
                 channel_id=channel_id,
+                **upstream_error_fields(exc),
             ),
             status_code=exc.status_code,
             headers=CORS_HEADERS,
@@ -538,6 +569,17 @@ async def get_stream(request: Request):
             ),
             status_code=status_code,
             headers=CORS_HEADERS,
+        )
+    except (CurlTimeout, CurlConnectionError) as exc:
+        code = 504 if isinstance(exc, CurlTimeout) else 502
+        logger.warning("Upstream transport failure | channel=%s | type=%s",
+                       channel_id, type(exc).__name__)
+        return JSONResponse(
+            build_stream_response(
+                success=False, status_code=code,
+                message=build_public_error_message(exc), channel_id=channel_id,
+            ),
+            status_code=code, headers=CORS_HEADERS,
         )
     except Exception as exc:
         logger.exception("Unhandled get_stream failure | channel_id=%s", channel_id)
@@ -609,6 +651,7 @@ async def channel_manifest_redirect(request: Request):
                 status_code=exc.status_code,
                 message=build_public_error_message(exc),
                 channel_id=channel_id,
+                **upstream_error_fields(exc),
             ),
             status_code=exc.status_code,
             headers=CORS_HEADERS,
@@ -625,6 +668,17 @@ async def channel_manifest_redirect(request: Request):
             ),
             status_code=status_code,
             headers=CORS_HEADERS,
+        )
+    except (CurlTimeout, CurlConnectionError) as exc:
+        code = 504 if isinstance(exc, CurlTimeout) else 502
+        logger.warning("Upstream transport failure | channel=%s | type=%s",
+                       channel_id, type(exc).__name__)
+        return JSONResponse(
+            build_stream_response(
+                success=False, status_code=code,
+                message=build_public_error_message(exc), channel_id=channel_id,
+            ),
+            status_code=code, headers=CORS_HEADERS,
         )
     except Exception as exc:
         logger.exception(
